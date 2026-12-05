@@ -1,6 +1,4 @@
 use flatbuffers::FlatBufferBuilder;
-#[cfg(feature = "zstd")]
-use zstd::stream::Encoder;
 
 use std::{
 	io::{Error as IoError, Write},
@@ -34,8 +32,39 @@ pub struct StreamWriter<W> {
 	pub(crate) buf_data: Vec<u8>,
 	pub(crate) schema: Schema,
 	pub(crate) compression: Compression,
+	encoder: Encoder,
 	pub(crate) metadata_written: usize,
 	pub(crate) writer: W,
+}
+
+/// A compressor for individual record batch buffers
+enum Encoder {
+	None,
+	#[cfg(feature = "lz4")]
+	Lz4,
+	#[cfg(feature = "zstd")]
+	Zstd {
+		compressor: zstd::bulk::Compressor<'static>,
+		scratch: Vec<u8>,
+	},
+}
+
+impl Encoder {
+	fn new(compression: Compression) -> Self {
+		match compression {
+			Compression::None => Self::None,
+			#[cfg(feature = "lz4")]
+			Compression::LZ4 => Self::Lz4,
+			#[cfg(feature = "zstd")]
+			Compression::Zstd(level) => Self::Zstd {
+				compressor: zstd::bulk::Compressor::new(
+					level.clamp(0, 22).into(),
+				)
+				.unwrap(),
+				scratch: Vec::new(),
+			},
+		}
+	}
 }
 
 fn write_continuation<W: Write>(w: &mut W) -> Result<(), IoError> {
@@ -71,11 +100,14 @@ impl<W: Write> StreamWriter<W> {
 
 		let (buf_metadata, _) = builder.collapse();
 
+		let encoder = Encoder::new(compression);
+
 		Ok(Self {
 			buf_metadata,
 			buf_data: Vec::new(),
 			schema,
 			compression,
+			encoder,
 			metadata_written,
 			writer,
 		})
@@ -98,6 +130,7 @@ impl<W: Write> StreamWriter<W> {
 			arrays,
 			&self.schema.fields,
 			self.compression,
+			&mut self.encoder,
 		)?;
 
 		write_continuation(&mut self.writer)?;
@@ -151,30 +184,42 @@ fn write_schema<'fbb>(
 	builder
 }
 
-fn write_vec(src: &[u8], dst: &mut Vec<u8>, compression: Compression) {
-	match compression {
-		Compression::None => dst.extend_from_slice(src),
+fn write_vec(encoder: &mut Encoder, src: &[u8], dst: &mut Vec<u8>) {
+	match encoder {
+		Encoder::None => dst.extend_from_slice(src),
 		#[cfg(feature = "lz4")]
-		Compression::LZ4 => {
+		Encoder::Lz4 => {
 			let len = src.len() as i64;
 			dst.extend_from_slice(&len.to_le_bytes());
+
 			let mut encoder =
-				lz4_flex::frame::FrameEncoder::new(dst);
+				lz4_flex::frame::FrameEncoder::new(Vec::new());
+
 			// writes to Vec<u8> are infallible
 			encoder.write_all(src).unwrap();
-			encoder.finish().unwrap();
+			let mut frame = encoder.finish().unwrap();
+
+			dst.append(&mut frame);
 		}
 		#[cfg(feature = "zstd")]
-		Compression::Zstd(level) => {
+		Encoder::Zstd {
+			compressor,
+			scratch,
+		} => {
 			let len = src.len() as i64;
 			dst.extend_from_slice(&len.to_le_bytes());
-			// the level is clamped
-			let mut encoder =
-				Encoder::new(dst, level.clamp(0, 22).into())
-					.unwrap();
-			// writes to Vec<u8> are infallible
-			encoder.write_all(src).unwrap();
-			encoder.finish().unwrap();
+
+			scratch.clear();
+			// `compress_to_buffer` writes at most `compress_bound`
+			// bytes
+			scratch.reserve(zstd::zstd_safe::compress_bound(
+				src.len(),
+			));
+			compressor
+				.compress_to_buffer(src, &mut *scratch)
+				.unwrap();
+
+			dst.append(scratch);
 		}
 	}
 }
@@ -192,6 +237,7 @@ fn write_batch<'a, 'fbb>(
 	arrays: impl IntoIterator<Item = &'a dyn Array>,
 	fields: &[Field],
 	compression: Compression,
+	encoder: &mut Encoder,
 ) -> Result<(FlatBufferBuilder<'fbb>, Vec<u8>)> {
 	let mut builder = FlatBufferBuilder::from_vec(buf_metadata);
 
@@ -229,7 +275,7 @@ fn write_batch<'a, 'fbb>(
 
 		array.walk_buffers(&mut |buf| {
 			let offset = buf_data.len() as i64;
-			write_vec(buf, &mut buf_data, compression);
+			write_vec(encoder, buf, &mut buf_data);
 			let length = buf_data.len() as i64 - offset;
 
 			buffers.push(Buffer::new(offset, length));
